@@ -119,7 +119,7 @@ the arch-repo. Bump `pkgver` in `packaging/arch/PKGBUILD` and `UFR_APP_VERSION` 
 ## Release keys
 
 Packages are signed with a GPG release key. The public half is
-`packaging/ufr2lt-ipp-signing-key.asc`; the private half is the `UFR2LT_IPP_GPG_KEY`
+`packaging/ufr2lt-ipp-signing-key.asc` (fingerprint `B08A 8B86 04E2 C9A1 5570  B8E3 B868 5D3E 457B BB71`); the private half is the `UFR2LT_IPP_GPG_KEY`
 repository secret (armored export, no passphrase). `ARCH_REPO_DISPATCH_TOKEN` (fine-grained
 token, Actions: write on `jpsutton/arch-repo`) lets a release notify the pacman repository at
 once; without it the repository picks the release up within the hour. To list the project in
