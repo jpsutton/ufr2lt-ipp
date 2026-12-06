@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Set up ufr2lt-ipp for one printer: write the config, start the service, add the CUPS queue.
+#   ufr2lt-ipp-setup <printer address> [--name <queue name>] [--no-queue]
+set -euo pipefail
+
+conf=/etc/ufr2lt-ipp/config.toml
+state=/var/lib/ufr2lt-ipp/state
+name=lbp7110cw
+queue=1
+host=
+
+usage() {
+  echo "usage: ufr2lt-ipp-setup <printer address> [--name <queue name>] [--no-queue]" >&2
+  exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --name) name=${2:?--name needs a value}; shift 2 ;;
+    --no-queue) queue=0; shift ;;
+    -h|--help) usage ;;
+    -*) usage ;;
+    *) [ -z "$host" ] || usage; host=$1; shift ;;
+  esac
+done
+[ -n "$host" ] || usage
+case $host in
+  *[!A-Za-z0-9._:-]*) echo "invalid printer address: $host" >&2; exit 2 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "run as root (sudo ufr2lt-ipp-setup ...)" >&2; exit 1; }
+
+install -d -m 0750 -o root -g ufr2lt-ipp "$(dirname "$conf")"
+if [ ! -f "$conf" ]; then
+  install -m 0640 -o root -g ufr2lt-ipp /etc/ufr2lt-ipp/config.toml.sample "$conf"
+fi
+# Set host in the [printer] section.
+awk -v host="$host" '
+  /^\[/ { sect = $0 }
+  sect == "[printer]" && /^host[ \t]*=/ { print "host = \"" host "\""; done = 1; next }
+  { print }
+  END { if (!done) exit 3 }
+' "$conf" > "$conf.new" || { rm -f "$conf.new"; echo "no host line in the [printer] section of $conf" >&2; exit 1; }
+chown root:ufr2lt-ipp "$conf.new"
+chmod 0640 "$conf.new"
+mv "$conf.new" "$conf"
+echo "printer address $host written to $conf"
+
+# The printer is added to the queue state only at first start: forget an older one.
+systemctl stop ufr2lt-ipp.service 2>/dev/null || true
+rm -f "$state"
+systemctl enable --now ufr2lt-ipp.service
+
+for _ in $(seq 1 30); do
+  (exec 3<>/dev/tcp/127.0.0.1/1631) 2>/dev/null && break
+  sleep 0.5
+done
+(exec 3<>/dev/tcp/127.0.0.1/1631) 2>/dev/null || {
+  echo "the service did not start; see: journalctl -u ufr2lt-ipp" >&2
+  exit 1
+}
+echo "service running on http://localhost:1631/ipp/print"
+
+if [ "$queue" -eq 1 ]; then
+  if command -v lpadmin >/dev/null 2>&1; then
+    systemctl enable --now cups.service 2>/dev/null || true
+    lpadmin -p "$name" -E -v ipp://localhost:1631/ipp/print -m everywhere
+    echo "CUPS queue '$name' added; print with: lp -d $name file.pdf"
+  else
+    echo "CUPS is not installed (pacman -S cups); add the queue later with:"
+    echo "  lpadmin -p $name -E -v ipp://localhost:1631/ipp/print -m everywhere"
+  fi
+fi

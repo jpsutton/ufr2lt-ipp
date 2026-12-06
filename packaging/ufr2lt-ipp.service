@@ -1,0 +1,39 @@
+[Unit]
+Description=LBP7110Cw IPP printer application
+Documentation=file:///usr/share/doc/ufr2lt-ipp/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ufr2lt-ipp
+Group=ufr2lt-ipp
+ExecStart=/usr/bin/ufr2lt-ipp server -o config=/etc/ufr2lt-ipp/config.toml
+Environment=UFR2LT_IPP_PATHS_SPOOL_DIR=/var/lib/ufr2lt-ipp/spool
+Environment=UFR2LT_IPP_PATHS_STATE_FILE=/var/lib/ufr2lt-ipp/state
+Restart=on-failure
+RestartSec=5
+StateDirectory=ufr2lt-ipp
+StateDirectoryMode=0700
+RuntimeDirectory=ufr2lt-ipp
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

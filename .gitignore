@@ -1,0 +1,24 @@
+# build output
+/build/
+/pkg/
+/src/pkg/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+
+# third party sources fetched by third_party/build-pappl.sh / the PKGBUILD
+/third_party/pappl/
+/packaging/arch/pappl-*.tar.gz
+/packaging/arch/src/
+/packaging/arch/pkg/
+
+# the clean-room specification lives in a private repository
+/spec/
+/.patchbay/
+
+# generated test artefacts (native job files for hardware tests, calibration pages)
+/hwtests/
+
+# editor and OS noise
+*.swp
+.DS_Store
+__pycache__/

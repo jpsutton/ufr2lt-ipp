@@ -1,0 +1,575 @@
+diff --git a/pappl/client-ipp.c b/pappl/client-ipp.c
+index 0fdb2b4..ad4cb66 100644
+--- a/pappl/client-ipp.c
++++ b/pappl/client-ipp.c
+@@ -184,7 +184,7 @@ _papplClientProcessIPP(
+ 	    else
+ 	      client->printer = papplSystemFindPrinter(client->system, NULL, ippGetInteger(ippFindAttribute(client->request, "printer-id", IPP_TAG_INTEGER), 0), NULL);
+ 	  }
+-	  else if ((client->printer = papplSystemFindPrinter(client->system, resource, 0, NULL)) != NULL)
++	  else if ((client->printer = papplSystemFindPrinter(client->system, !strncmp(resource, "/printers/", 10) ? "/" : resource, 0, NULL)) != NULL)
+ 	  {
+ 	    if (!strcmp(name, "job-uri") && (resptr = strrchr(resource, '/')) != NULL)
+ 	    {
+diff --git a/pappl/job-accessors.c b/pappl/job-accessors.c
+index 2ecdca5..47cb23c 100644
+--- a/pappl/job-accessors.c
++++ b/pappl/job-accessors.c
+@@ -696,3 +696,17 @@ _papplJobSetState(pappl_job_t  *job,	// I - Job
+ 
+   _papplRWUnlock(job);
+ }
++
++
++//
++// 'papplJobHasMoreDocuments()' - Check whether more documents of a
++//                                multiple-document job follow the one that
++//                                is currently being processed.
++//
++
++bool					// O - `true` if more documents follow
++papplJobHasMoreDocuments(
++    pappl_job_t *job)			// I - Job
++{
++  return (job ? job->more_docs : false);
++}
+diff --git a/pappl/job-ipp.c b/pappl/job-ipp.c
+index f8e6243..cf7ccbf 100644
+--- a/pappl/job-ipp.c
++++ b/pappl/job-ipp.c
+@@ -88,6 +88,26 @@ _papplJobCopyAttributesNoLock(
+ }
+ 
+ 
++//
++// '_papplJobSubmitCollected()' - Submit a multiple-document job whose
++//                                documents have all been received.
++//
++
++void
++_papplJobSubmitCollected(pappl_job_t *job)
++{
++  if (!job->docs_open && job->num_docs == 0)
++    return;
++
++  job->docs_open = false;
++  if (job->num_docs > 0)
++  {
++    job->format = job->doc_format[0];
++    _papplJobSubmitFile(job, job->doc_filename[0]);
++  }
++}
++
++
+ //
+ // '_papplJobCopyDocumentData()' - Finish receiving a document file in an IPP
+ //                                 request and start processing.
+@@ -103,11 +123,16 @@ _papplJobCopyDocumentData(
+   ssize_t		bytes,		// Bytes read
+ 			total = 0;	// Total bytes copied
+   cups_array_t		*ra;		// Attributes to send in response
++  ipp_attribute_t	*lastattr = ippFindAttribute(client->request, "last-document", IPP_TAG_BOOLEAN);
++  bool			last_document = !lastattr || ippGetBoolean(lastattr, 0);
++					// Last (or only) document?
++  bool			multi = !last_document || job->docs_open;
++					// Part of a multiple-document job?
+ 
+ 
+   // If we have a PWG or Apple raster file, process it directly or return
+   // server-error-busy...
+-  if (!strcmp(job->format, "image/pwg-raster") || !strcmp(job->format, "image/urf"))
++  if (!multi && (!strcmp(job->format, "image/pwg-raster") || !strcmp(job->format, "image/urf")))
+   {
+     _papplRWLockRead(job->printer);
+ 
+@@ -195,8 +220,30 @@ _papplJobCopyDocumentData(
+ 
+   job->fd = -1;
+ 
+-  // Submit the job for processing...
+-  _papplJobSubmitFile(job, filename);
++  if (multi)
++  {
++    // Collect the document; the job is submitted with the last one...
++    if (job->num_docs >= PAPPL_MAX_DOCS)
++    {
++      unlink(filename);
++      papplClientRespondIPP(client, IPP_STATUS_ERROR_TOO_MANY_DOCUMENTS, "Too many documents in this job.");
++      goto abort_job;
++    }
++
++    job->doc_filename[job->num_docs] = strdup(filename);
++    job->doc_format[job->num_docs]   = job->format;
++    job->num_docs ++;
++
++    if (last_document)
++      _papplJobSubmitCollected(job);
++    else
++      job->docs_open = true;
++  }
++  else
++  {
++    // Submit the job for processing...
++    _papplJobSubmitFile(job, filename);
++  }
+ 
+   complete_job:
+ 
+@@ -323,12 +370,21 @@ _papplJobCopyStateNoLock(
+       const char	*svalues[32];	// String values
+       pappl_jreason_t	bit;		// Current reason bit
+ 
+-      for (bit = PAPPL_JREASON_ABORTED_BY_SYSTEM; bit <= PAPPL_JREASON_WARNINGS_DETECTED; bit *= 2)
++      for (bit = PAPPL_JREASON_ABORTED_BY_SYSTEM; bit <= PAPPL_JREASON_JOB_HOLD_UNTIL_SPECIFIED; bit *= 2)
+       {
+         if (bit & job->state_reasons)
+           svalues[num_values ++] = _papplJobReasonString(bit);
+       }
+ 
++      if (num_values == 0)
++      {
++        // The reason bits were not in the enumerated range (e.g., hold-until)
++        if (job->state_reasons & PAPPL_JREASON_JOB_HOLD_UNTIL_SPECIFIED)
++          svalues[num_values ++] = "job-hold-until-specified";
++        else
++          svalues[num_values ++] = "none";
++      }
++
+       ippAddStrings(ipp, group_tag, IPP_CONST_TAG(IPP_TAG_KEYWORD), "job-state-reasons", IPP_NUM_CAST num_values, NULL, svalues);
+     }
+     else
+@@ -537,9 +593,13 @@ _papplJobValidateDocumentAttributes(
+ 
+   _papplRWLockRead(client->printer);
+ 
+-  if (op != IPP_OP_CREATE_JOB && (supported = ippFindAttribute(client->printer->attrs, "document-format-supported", IPP_TAG_MIMETYPE)) != NULL && !ippContainsString(supported, format))
++  if ((supported = ippFindAttribute(client->printer->driver_attrs, "document-format-supported", IPP_TAG_MIMETYPE)) == NULL)
++    supported = ippFindAttribute(client->printer->attrs, "document-format-supported", IPP_TAG_MIMETYPE);
++
++  if (op != IPP_OP_CREATE_JOB && supported != NULL && format && !ippContainsString(supported, format))
+   {
+     papplClientRespondIPPUnsupported(client, attr);
++    ippSetStatusCode(client->response, IPP_STATUS_ERROR_DOCUMENT_FORMAT_NOT_SUPPORTED);
+     valid = false;
+   }
+ 
+@@ -644,6 +704,8 @@ ipp_close_job(pappl_client_t *client)	// I - Client
+         break;
+ 
+     default :
++	if (job->docs_open)
++	  _papplJobSubmitCollected(job);
+ 	papplClientRespondIPP(client, IPP_STATUS_OK, NULL);
+         break;
+   }
+@@ -797,7 +859,7 @@ ipp_send_document(
+ 
+   if (have_data)
+   {
+-    if (job->filename || job->fd >= 0 || job->streaming)
++    if ((job->filename && !job->docs_open) || job->fd >= 0 || job->streaming)
+     {
+       papplClientRespondIPP(client, IPP_STATUS_ERROR_MULTIPLE_JOBS_NOT_SUPPORTED, "Multiple document jobs are not supported.");
+       _papplClientFlushDocumentData(client);
+@@ -838,6 +900,14 @@ ipp_send_document(
+     return;
+   }
+ 
++  if (!have_data && job->docs_open)
++  {
++    // Final Send-Document without data: close the collected job
++    _papplJobSubmitCollected(job);
++    papplClientRespondIPP(client, IPP_STATUS_OK, NULL);
++    return;
++  }
++
+   if (!have_data && !job->filename)
+     job->state = IPP_JSTATE_ABORTED;
+ 
+diff --git a/pappl/job-private.h b/pappl/job-private.h
+index 7ad6cb6..21a9549 100644
+--- a/pappl/job-private.h
++++ b/pappl/job-private.h
+@@ -19,6 +19,8 @@
+ // Types and structures...
+ //
+ 
++#define PAPPL_MAX_DOCS 32			// Maximum documents in one job
++
+ struct _pappl_job_s			// Job data
+ {
+   pthread_rwlock_t	rwlock;			// Reader/writer lock
+@@ -44,6 +46,14 @@ struct _pappl_job_s			// Job data
+ 			impcompleted;		// "job-impressions-completed" value
+   ipp_t			*attrs;			// Static attributes
+   char			*filename;		// Print file name
++  // Multiple-document jobs (Create-Job + several Send-Document operations)
++  int			num_docs;		// Number of collected documents
++  char			*doc_filename[PAPPL_MAX_DOCS];
++						// Collected document files
++  const char		*doc_format[PAPPL_MAX_DOCS];
++						// Collected document formats
++  bool			docs_open;		// Waiting for more documents?
++  bool			more_docs;		// More documents follow the current one
+   int			fd;			// Print file descriptor
+   bool			streaming;		// Streaming job?
+   void			*data;			// Per-job driver data
+@@ -71,6 +81,7 @@ extern bool		_papplJobFilterPNG(pappl_job_t *job, pappl_device_t *device, void *
+ extern bool		_papplJobHoldNoLock(pappl_job_t *job, const char *username, const char *until, time_t until_time) _PAPPL_PRIVATE;
+ extern void		*_papplJobProcess(pappl_job_t *job) _PAPPL_PRIVATE;
+ extern void		_papplJobProcessIPP(pappl_client_t *client) _PAPPL_PRIVATE;
++extern void		_papplJobSubmitCollected(pappl_job_t *job) _PAPPL_PRIVATE;
+ extern void		_papplJobProcessRaster(pappl_job_t *job, pappl_client_t *client) _PAPPL_PRIVATE;
+ extern const char	*_papplJobReasonString(pappl_jreason_t reason) _PAPPL_PRIVATE;
+ extern void		_papplJobReleaseNoLock(pappl_job_t *job, const char *username) _PAPPL_PRIVATE;
+diff --git a/pappl/job-process.c b/pappl/job-process.c
+index a6428c3..077474e 100644
+--- a/pappl/job-process.c
++++ b/pappl/job-process.c
+@@ -529,26 +529,52 @@ _papplJobProcess(pappl_job_t *job)	// I - Job
+   // Start processing the job...
+   if (start_job(job))
+   {
+-    // Do file-specific conversions...
+-    if ((filter = _papplSystemFindMIMEFilter(job->system, job->format, job->printer->driver_data.format)) == NULL)
+-      filter =_papplSystemFindMIMEFilter(job->system, job->format, "image/pwg-raster");
++    int	doc,				// Current document
++	ndocs = job->num_docs > 1 ? job->num_docs : 1;
++					// Number of documents to process
++    char *primary = job->filename;	// Primary file name (owned by the job)
+ 
+-    if (filter)
++    for (doc = 0; doc < ndocs; doc ++)
+     {
+-      if (!(filter->cb)(job, job->printer->device, filter->cbdata))
+-	job->state = IPP_JSTATE_ABORTED;
+-    }
+-    else if (!strcmp(job->format, job->printer->driver_data.format))
+-    {
+-      if (!filter_raw(job, job->printer->device))
+-	job->state = IPP_JSTATE_ABORTED;
+-    }
+-    else
+-    {
+-      // Abort a job we can't process...
+-      papplLogJob(job, PAPPL_LOGLEVEL_ERROR, "Unable to process job with format '%s'.", job->format);
+-      job->state = IPP_JSTATE_ABORTED;
++      if (doc > 0)
++      {
++        // Additional document of a multiple-document job...
++        if (job->state != IPP_JSTATE_PROCESSING || job->is_canceled)
++          break;
++
++        job->filename = job->doc_filename[doc];
++        job->format   = job->doc_format[doc];
++      }
++
++      job->more_docs = (doc + 1) < ndocs;
++
++      // Do file-specific conversions...
++      if ((filter = _papplSystemFindMIMEFilter(job->system, job->format, job->printer->driver_data.format)) == NULL)
++        filter =_papplSystemFindMIMEFilter(job->system, job->format, "image/pwg-raster");
++
++      if (filter)
++      {
++        if (!(filter->cb)(job, job->printer->device, filter->cbdata))
++          job->state = IPP_JSTATE_ABORTED;
++      }
++      else if (!strcmp(job->format, job->printer->driver_data.format))
++      {
++        if (!filter_raw(job, job->printer->device))
++          job->state = IPP_JSTATE_ABORTED;
++      }
++      else
++      {
++        // Abort a job we can't process...
++        papplLogJob(job, PAPPL_LOGLEVEL_ERROR, "Unable to process job with format '%s'.", job->format);
++        job->state = IPP_JSTATE_ABORTED;
++      }
++
++      if (job->state == IPP_JSTATE_ABORTED)
++        break;
+     }
++
++    job->filename  = primary;
++    job->more_docs = false;
+   }
+ 
+   // Move the job to a completed state...
+diff --git a/pappl/job.c b/pappl/job.c
+index 404ac02..9a4ca12 100644
+--- a/pappl/job.c
++++ b/pappl/job.c
+@@ -506,7 +506,10 @@ papplJobOpenFile(
+   }
+ 
+   // Create a filename with the job-id, job-name, and document-format (extension)...
+-  snprintf(fname, fnamesize, "%s/p%05dj%09d-%s.%s", directory, job->printer->printer_id, job->job_id, name, ext);
++  if (job->num_docs > 0)
++    snprintf(fname, fnamesize, "%s/p%05dj%09d-%s-d%d.%s", directory, job->printer->printer_id, job->job_id, name, job->num_docs + 1, ext);
++  else
++    snprintf(fname, fnamesize, "%s/p%05dj%09d-%s.%s", directory, job->printer->printer_id, job->job_id, name, ext);
+ 
+   if (!strcmp(mode, "r"))
+     return (open(fname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_BINARY));
+@@ -610,6 +613,25 @@ _papplJobRemoveFile(pappl_job_t *job)	// I - Job
+ 
+   free(job->filename);
+   job->filename = NULL;
++
++  // Remove the additional documents of a multiple-document job, too
++  {
++    int i;
++
++    for (i = 0; i < job->num_docs; i ++)
++    {
++      if (job->doc_filename[i])
++      {
++        const char *f = job->doc_filename[i];
++
++        if ((!strncmp(f, job->system->directory, dirlen) && f[dirlen] == '/') || (!strncmp(f, tempdir, templen) && f[templen] == '/'))
++          unlink(f);
++        free(job->doc_filename[i]);
++        job->doc_filename[i] = NULL;
++      }
++    }
++    job->num_docs = 0;
++  }
+ }
+ 
+ 
+diff --git a/pappl/job.h b/pappl/job.h
+index a5bd592..7c9ca0c 100644
+--- a/pappl/job.h
++++ b/pappl/job.h
+@@ -70,6 +70,7 @@ extern int		papplJobGetCopies(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern int		papplJobGetCopiesCompleted(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern void		*papplJobGetData(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern const char	*papplJobGetFilename(pappl_job_t *job) _PAPPL_PUBLIC;
++extern bool		papplJobHasMoreDocuments(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern const char	*papplJobGetFormat(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern int		papplJobGetID(pappl_job_t *job) _PAPPL_PUBLIC;
+ extern int		papplJobGetImpressions(pappl_job_t *job) _PAPPL_PUBLIC;
+diff --git a/pappl/printer-accessors.c b/pappl/printer-accessors.c
+index d8cef8d..bb4a927 100644
+--- a/pappl/printer-accessors.c
++++ b/pappl/printer-accessors.c
+@@ -1447,3 +1447,28 @@ papplPrinterSetSupplies(
+ 
+   _papplRWUnlock(printer);
+ }
++
++
++//
++// 'papplPrinterSetDeviceStopped()' - Stop or resume the printer because the
++//                                    device reports (or no longer reports) an
++//                                    error.  The "paused" reason is not added.
++//
++
++void
++papplPrinterSetDeviceStopped(
++    pappl_printer_t *printer,		// I - Printer
++    bool            stopped)		// I - `true` to stop, `false` to resume
++{
++  if (!printer)
++    return;
++
++  _papplRWLockWrite(printer);
++  printer->device_stopped = stopped;
++  _papplRWUnlock(printer);
++
++  if (stopped)
++    papplPrinterPause(printer);
++  else
++    papplPrinterResume(printer);
++}
+diff --git a/pappl/printer-ipp.c b/pappl/printer-ipp.c
+index 87e1f53..8c69b28 100644
+--- a/pappl/printer-ipp.c
++++ b/pappl/printer-ipp.c
+@@ -675,7 +675,7 @@ _papplPrinterCopyStateNoLock(
+     {
+       if (printer->is_stopped)
+ 	attr = ippAddString(ipp, group_tag, IPP_CONST_TAG(IPP_TAG_KEYWORD), "printer-state-reasons", NULL, "moving-to-paused");
+-      else if (printer->state == IPP_PSTATE_STOPPED)
++      else if (printer->state == IPP_PSTATE_STOPPED && !printer->device_stopped)
+ 	attr = ippAddString(ipp, group_tag, IPP_CONST_TAG(IPP_TAG_KEYWORD), "printer-state-reasons", NULL, "paused");
+ 
+       if (printer->hold_new_jobs)
+@@ -700,7 +700,7 @@ _papplPrinterCopyStateNoLock(
+     {
+       pappl_preason_t	bit;			// Reason bit
+ 
+-      for (bit = PAPPL_PREASON_OTHER; bit <= PAPPL_PREASON_TONER_LOW; bit *= 2)
++      for (bit = PAPPL_PREASON_OTHER; bit <= PAPPL_PREASON_MARKER_SUPPLY_MISSING; bit *= 2)
+       {
+         if (printer->state_reasons & bit)
+ 	{
+@@ -713,7 +713,7 @@ _papplPrinterCopyStateNoLock(
+ 
+       if (printer->is_stopped)
+ 	ippSetString(ipp, &attr, ippGetCount(attr), "moving-to-paused");
+-      else if (printer->state == IPP_PSTATE_STOPPED)
++      else if (printer->state == IPP_PSTATE_STOPPED && !printer->device_stopped)
+ 	ippSetString(ipp, &attr, ippGetCount(attr), "paused");
+ 
+       if (printer->hold_new_jobs)
+diff --git a/pappl/printer-private.h b/pappl/printer-private.h
+index dd76db6..aa935f0 100644
+--- a/pappl/printer-private.h
++++ b/pappl/printer-private.h
+@@ -54,6 +54,7 @@ struct _pappl_printer_s			// Printer data
+   time_t		state_time;		// "printer-state-change-time" value
+   bool			is_accepting,		// Are we accepting jobs?
+ 			is_stopped,		// Are we stopping this printer?
++			device_stopped,		// Stopped because the device reports an error?
+ 			is_deleted;		// Has this printer been deleted?
+   char			*device_id,		// "printer-device-id" value
+ 			*device_uri;		// Device URI
+diff --git a/pappl/printer-support.c b/pappl/printer-support.c
+index 6f7bc76..24062ee 100644
+--- a/pappl/printer-support.c
++++ b/pappl/printer-support.c
+@@ -162,23 +162,24 @@ static const char * const pappl_media_trackings[] =
+ 
+ static const char * const pappl_preasons[] =
+ {
+-  "other",
+-  "cover-open",
+-  "input-tray-missing",
+-  "marker-supply-empty",
+-  "marker-supply-low",
+-  "marker-waste-almost-full",
+-  "marker-waste-full",
+-  "media-empty",
+-  "media-jam",
+-  "media-low",
+-  "media-needed",
+-  "offline",
+-  "spool-area-full",
+-  "toner-empty",
+-  "toner-low",
+-  "door-open",
+-  "identify-printer-requested"
++  "other-error",
++  "cover-open-error",
++  "input-tray-missing-error",
++  "marker-supply-empty-error",
++  "marker-supply-low-report",
++  "marker-waste-almost-full-report",
++  "marker-waste-full-error",
++  "media-empty-error",
++  "media-jam-error",
++  "media-low-report",
++  "media-needed-error",
++  "offline-report",
++  "spool-area-full-report",
++  "toner-empty-error",
++  "toner-low-report",
++  "door-open-error",
++  "identify-printer-requested",
++  "marker-supply-missing-error"
+ };
+ 
+ static const char * const pappl_raster_types[] =
+diff --git a/pappl/printer.c b/pappl/printer.c
+index 83d8e7c..d1a242d 100644
+--- a/pappl/printer.c
++++ b/pappl/printer.c
+@@ -429,7 +429,7 @@ papplPrinterCreate(
+   ippAddString(printer->attrs, IPP_TAG_PRINTER, IPP_TAG_URI, "device-uuid", NULL, uuid);
+ 
+   // document-format-default
+-  ippAddString(printer->attrs, IPP_TAG_PRINTER, IPP_CONST_TAG(IPP_TAG_MIMETYPE), "document-format-default", NULL, "application/octet-stream");
++  ippAddString(printer->attrs, IPP_TAG_PRINTER, IPP_CONST_TAG(IPP_TAG_MIMETYPE), "document-format-default", NULL, "application/pdf");
+ 
+   // generated-natural-language-supported
+   ippAddString(printer->attrs, IPP_TAG_PRINTER, IPP_CONST_TAG(IPP_TAG_LANGUAGE), "generated-natural-language-supported", NULL, "en");
+@@ -468,7 +468,7 @@ papplPrinterCreate(
+   ippAddStrings(printer->attrs, IPP_TAG_PRINTER, IPP_CONST_TAG(IPP_TAG_KEYWORD), "multiple-document-handling-supported", sizeof(multiple_document_handling) / sizeof(multiple_document_handling[0]), NULL, multiple_document_handling);
+ 
+   // multiple-document-jobs-supported
+-  ippAddBoolean(printer->attrs, IPP_TAG_PRINTER, "multiple-document-jobs-supported", 0);
++  ippAddBoolean(printer->attrs, IPP_TAG_PRINTER, "multiple-document-jobs-supported", 1);
+ 
+   // multiple-operation-time-out
+   ippAddInteger(printer->attrs, IPP_TAG_PRINTER, IPP_TAG_INTEGER, "multiple-operation-time-out", 60);
+diff --git a/pappl/printer.h b/pappl/printer.h
+index c261f5f..ab985ba 100644
+--- a/pappl/printer.h
++++ b/pappl/printer.h
+@@ -145,7 +145,9 @@ enum pappl_preason_e			// IPP "printer-state-reasons" bit values
+   PAPPL_PREASON_DOOR_OPEN = 0x8000,		// 'door-open'
+   PAPPL_PREASON_IDENTIFY_PRINTER_REQUESTED = 0x10000,
+ 						// 'identify-printer-requested'
+-  PAPPL_PREASON_DEVICE_STATUS = 0xefff		// Supported @link papplDeviceGetStatus@ bits
++  PAPPL_PREASON_MARKER_SUPPLY_MISSING = 0x20000,
++						// 'marker-supply-missing-error'
++  PAPPL_PREASON_DEVICE_STATUS = 0x2efff		// Supported @link papplDeviceGetStatus@ bits
+ };
+ 
+ enum pappl_raster_type_e		// IPP "pwg-raster-document-type-supported" bit values
+@@ -435,6 +437,7 @@ extern pappl_device_t	*papplPrinterOpenDevice(pappl_printer_t *printer) _PAPPL_P
+ extern int		papplPrinterOpenFile(pappl_printer_t *printer, char *fname, size_t fnamesize, const char *directory, const char *resname, const char *ext, const char *mode) _PAPPL_PUBLIC;
+ 
+ extern void		papplPrinterPause(pappl_printer_t *printer) _PAPPL_PUBLIC;
++extern void		papplPrinterSetDeviceStopped(pappl_printer_t *printer, bool stopped) _PAPPL_PUBLIC;
+ 
+ extern bool		papplPrinterReleaseHeldNewJobs(pappl_printer_t *printer, const char *username) _PAPPL_PUBLIC;
+ extern void		papplPrinterRemoveLink(pappl_printer_t *printer, const char *label) _PAPPL_PUBLIC;
+diff --git a/pappl/system-accessors.c b/pappl/system-accessors.c
+index de9204b..1aece80 100644
+--- a/pappl/system-accessors.c
++++ b/pappl/system-accessors.c
+@@ -8,6 +8,7 @@
+ //
+ 
+ #include "system-private.h"
++#include <sys/stat.h>
+ #ifdef HAVE_LIBJPEG
+ #  include <jpeglib.h>
+ #  ifndef JPEG_LIB_VERSION_MAJOR	// Added in JPEGLIB 9
+@@ -2617,7 +2618,10 @@ add_listeners(
+ 	system->listeners[system->num_listeners ++].events = POLLIN;
+ 
+ 	if (name && *name == '/')
++	{
++	  chmod(name, 0600);		// control socket: owner only (was world-writable)
+ 	  papplLog(system, PAPPL_LOGLEVEL_INFO, "Listening for connections on '%s'.", name);
++	}
+ 	else
+ 	  papplLog(system, PAPPL_LOGLEVEL_INFO, "Listening for connections on '%s:%d'.", name ? name : "*", port);
+       }
+diff --git a/pappl/system-ipp.c b/pappl/system-ipp.c
+index 59723ae..d2ed766 100644
+--- a/pappl/system-ipp.c
++++ b/pappl/system-ipp.c
+@@ -973,7 +973,7 @@ ipp_get_system_attributes(
+     {
+       pappl_preason_t	bit;			// Reason bit
+ 
+-      for (attr = NULL, bit = PAPPL_PREASON_OTHER; bit <= PAPPL_PREASON_TONER_LOW; bit *= 2)
++      for (attr = NULL, bit = PAPPL_PREASON_OTHER; bit <= PAPPL_PREASON_MARKER_SUPPLY_MISSING; bit *= 2)
+       {
+         if (state_reasons & bit)
+ 	{
+diff --git a/pappl/system-loadsave.c b/pappl/system-loadsave.c
+index bd3f818..c32718d 100644
+--- a/pappl/system-loadsave.c
++++ b/pappl/system-loadsave.c
+@@ -341,7 +341,14 @@ papplSystemLoadState(
+ 	      continue;
+ 	    }
+ 
+-	    ippReadFile(attr_fd, job->attrs);
++	    {
++      // Drop the attributes created by _papplJobCreate(); the saved file has them all
++      ipp_attribute_t *old;
++
++      while ((old = ippFirstAttribute(job->attrs)) != NULL)
++        ippDeleteAttribute(job->attrs, old);
++      ippReadFile(attr_fd, job->attrs);
++    }
+ 	    close(attr_fd);
+ 
+ 	    if (!job->filename || stat(job->filename, &jobbuf))

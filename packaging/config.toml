@@ -1,0 +1,53 @@
+# ufr2lt-ipp configuration (copy to /etc/ufr2lt-ipp/config.toml, mode 0600).
+# Precedence: command line (-o key=value) > environment (UFR2LT_IPP_<SECTION>_<KEY>) >
+# this file > built-in defaults.  See docs/CONFIG.md.
+
+[printer]
+name = "LBP7110Cw"
+host = ""                      # the printer's address; ufr2lt-ipp-setup fills it in
+port = 9100                    # raw print port
+transport = "raw"              # raw (lpd is reserved, not implemented)
+snmp_port = 161
+http_port = 80                 # CPCA management channel, used to read the colour registration
+connect_timeout_s = 10
+write_timeout_s = 120
+idle_timeout_s = 30
+connect_retries = 3
+max_queued_jobs = 25
+
+[ipp]
+listen = "localhost"           # "*" for all interfaces; the endpoint has no authentication or TLS
+port = 1631                    # CUPS usually owns 631
+advertise = false              # DNS-SD announcements
+
+[status]
+enabled = true
+snmp_community = "public"
+poll_interval_s = 30
+snmp_timeout_ms = 1500
+wait_completion = true         # hold the job until the printer reports it finished
+stop_on_error = true           # printer-state = stopped (queue held) while the device reports cover open,
+                               # paper out (with a job waiting), toner/cartridge missing or empty, jam
+
+[defaults]
+media = "na_letter_8.5x11in"
+color_mode = "color"           # color | monochrome
+quality = "normal"             # draft | normal | high
+
+[tone]
+# Densities (0..255 of full toner) of the four 2-bit pixel values; tune against prints.
+levels = "0,85,170,255"
+
+[registration]
+mode = "auto"                  # auto: read from the device | off | manual
+ttl_s = 300
+# values = "5,-4,-5,-330,-263,-331,42,-15,-20,90,46,29"   # manual: K,Y,M,C x left,centre,right (micrometres)
+
+[logging]
+level = "info"                 # debug | info | warn | error | fatal
+file = "-"                     # "-" = stderr (journal)
+
+[paths]
+# spool_dir = "/var/lib/ufr2lt-ipp/spool"
+# state_file = "/var/lib/ufr2lt-ipp/state"
+# ghostscript = "gs"

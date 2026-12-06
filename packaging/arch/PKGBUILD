@@ -1,0 +1,49 @@
+# Builds ufr2lt-ipp from this source checkout (PAPPL 1.4.9 is fetched, patched and linked in):
+#   cd packaging/arch && makepkg -si
+pkgname=ufr2lt-ipp
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="IPP printer application for the LBP7110Cw (UFR II LT), for CUPS and other IPP clients"
+arch=(x86_64 aarch64)
+url="https://github.com/jpsutton/ufr2lt-ipp"
+# Apache-2.0: PAPPL, linked statically.
+license=(GPL-3.0-or-later Apache-2.0)
+depends=(glibc libcups ghostscript openssl avahi libjpeg-turbo libpng libusb pam zlib)
+makedepends=(gcc make pkgconf patch)
+optdepends=('cups: print from the system print queue (lpadmin -m everywhere)')
+backup=(etc/ufr2lt-ipp/config.toml)
+install=ufr2lt-ipp.install
+options=(!debug)
+_pappl=1.4.9
+source=("pappl-${_pappl}.tar.gz::https://github.com/michaelrsweet/pappl/archive/refs/tags/v${_pappl}.tar.gz")
+sha256sums=('eef2d3c4b9e0c49f9fcd368bf112a842827c64b521ee2f8075db3b76d8b7178f')
+
+_srcroot="$(realpath "${startdir}/../..")"
+
+prepare() {
+  cd "${srcdir}/pappl-${_pappl}"
+  patch -Np1 -i "${_srcroot}/third_party/patches/0001-multiple-document-jobs.patch"
+}
+
+build() {
+  cd "${srcdir}/pappl-${_pappl}"
+  ./configure --disable-shared
+  make -C pappl libpappl.a
+
+  cd "${_srcroot}"
+  make app BUILD="${srcdir}/build" PAPPL_DIR="${srcdir}/pappl-${_pappl}"
+}
+
+check() {
+  cd "${_srcroot}"
+  make check BUILD="${srcdir}/build"
+}
+
+package() {
+  cd "${_srcroot}"
+  make install BUILD="${srcdir}/build" PAPPL_DIR="${srcdir}/pappl-${_pappl}" \
+    DESTDIR="${pkgdir}" PREFIX=/usr
+  # The shipped sample is the default configuration, kept across upgrades (backup=).
+  install -Dm640 packaging/config.toml "${pkgdir}/etc/ufr2lt-ipp/config.toml"
+  install -Dm640 packaging/config.toml "${pkgdir}/etc/ufr2lt-ipp/config.toml.sample"
+}

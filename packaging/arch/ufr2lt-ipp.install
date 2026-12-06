@@ -1,0 +1,27 @@
+# The service runs as the ufr2lt-ipp user and must read its 0640 config.
+# pacman runs the sysusers hook after this script, so create the user here too.
+_fix_config() {
+  systemd-sysusers ufr2lt-ipp.conf >/dev/null 2>&1 || true
+  if [ -f etc/ufr2lt-ipp/config.toml ] && [ "$(stat -c %G etc/ufr2lt-ipp/config.toml)" = root ]; then
+    chgrp ufr2lt-ipp etc/ufr2lt-ipp/config.toml 2>/dev/null || true
+  fi
+}
+
+post_install() {
+  _fix_config
+  cat <<MSG
+==> ufr2lt-ipp installed. Next steps (as root):
+      ufr2lt-ipp-setup <printer address>
+    It writes /etc/ufr2lt-ipp/config.toml, starts the service and adds a CUPS queue.
+    Manual setup: see /usr/share/doc/ufr2lt-ipp/README.md
+MSG
+}
+
+post_upgrade() {
+  _fix_config
+  systemctl try-restart ufr2lt-ipp.service >/dev/null 2>&1 || true
+}
+
+pre_remove() {
+  systemctl disable --now ufr2lt-ipp.service >/dev/null 2>&1 || true
+}

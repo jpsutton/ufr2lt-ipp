@@ -1,0 +1,37 @@
+# Build the Arch package and run all tests on the staging -> release pull request, so a release is
+# built once: PAPPL fetched, patched and linked; unit and vector tests (check() of the PKGBUILD);
+# IPP integration tests against the mock printers. release.yml signs and publishes this artifact
+# without rebuilding. Pull requests into staging do not run this (see checks.yml).
+# workflow_dispatch runs it on any branch, for testing the build itself.
+name: build
+
+on:
+  pull_request:
+    branches: [release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest head of a pull request matters.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test (archlinux container)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -w /src archlinux:latest scripts/ci/build-arch.sh
+          sudo chown -R "$(id -u):$(id -g)" out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ufr2lt-ipp-arch
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
